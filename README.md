@@ -30,41 +30,6 @@ A lightweight, terminal-styled notes app for Windows that lives in your system t
 - **Start with Windows** -- toggle from tray menu to auto-launch on boot.
 - **Fully customizable** -- change background, text, accent colors, font family, and font size from the built-in config panel.
 
-## Screenshots
-
-### List View
-```
- $ quicknotes                    [+new] [cfg]
- ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
- > grep ___
-
-  0  > my api keys
-      openai: sk-... stripe: pk_live_...
-      2026-02-07 14:30
-
-  1  > docker commands
-      docker ps -a, docker logs -f container
-      2026-02-07 13:15
- ───────────────────────────────────────────
- 2 notes                ctrl+n: new  ctrl+f: search
-```
-
-### Editor with Tabs
-```
- < back                      [copy] [del]
- ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
- ▎ my api keys ▎ docker commands  x ▎
- ────────────────────────────────────────
-  1 │ # Docker Commands
-  2 │
-  3 │ docker ps -a
-  4 │ docker logs -f <container>
-  5 │ docker exec -it <container> bash
-  6 │ docker compose up -d
- ───────────────────────────────────────
- Ln 3, Col 1          6L  12W  142C  ctrl+w: close tab
-```
-
 ## Download
 
 ### Standalone Exe (Recommended)
