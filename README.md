@@ -65,32 +65,24 @@ A lightweight, terminal-styled notes app for Windows that lives in your system t
  Ln 3, Col 1          6L  12W  142C  ctrl+w: close tab
 ```
 
-## Installation
+## Download
 
-### Prerequisites
+### Standalone Exe (Recommended)
 
-- **Python 3.10+** (tested with 3.13)
-- **Windows 10/11**
+Download **`QuickNotes.exe`** from the [latest release](https://github.com/ImNyx4/QuickNotes/releases/latest). No Python needed -- just run it.
 
-### Quick Start
+### From Source
+
+Requires **Python 3.10+** and **Windows 10/11**.
 
 ```bash
-# Clone the repo
 git clone https://github.com/ImNyx4/QuickNotes.git
 cd QuickNotes
-
-# Install dependencies
 pip install -r requirements.txt
-
-# Run it
 python quicknotes.py
 ```
 
-Or use the one-click installer:
-
-```bash
-install.bat
-```
+Or use `install.bat` for a one-click setup.
 
 ### Start with Windows
 
