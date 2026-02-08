@@ -4,7 +4,7 @@ import sys
 import threading
 import uuid
 import winreg
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import tkinter as tk
@@ -18,6 +18,9 @@ from PIL import Image, ImageDraw
 DATA_DIR = Path.home() / ".quicknotes"
 DATA_FILE = DATA_DIR / "notes.json"
 SETTINGS_FILE = DATA_DIR / "settings.json"
+SYNC_CONFIG_FILE = DATA_DIR / "sync_config.json"
+
+TOMBSTONE_MAX_DAYS = 30
 
 APP_NAME = "QuickNotes"
 REG_KEY_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
@@ -71,6 +74,44 @@ def save_settings(settings):
         json.dump(settings, f, indent=2)
 
 
+DEFAULT_SYNC_CONFIG = {
+    "enabled": False,
+    "identity_key_public": None,
+    "identity_key_secret": None,
+    "peer_public_key": None,
+    "peer_address": None,
+    "relay_address": "relay.example.com:9876",
+    "last_sync_time": None,
+}
+
+
+def load_sync_config():
+    result = dict(DEFAULT_SYNC_CONFIG)
+    if SYNC_CONFIG_FILE.exists():
+        with open(SYNC_CONFIG_FILE, "r", encoding="utf-8") as f:
+            stored = json.load(f)
+        result.update(stored)
+    return result
+
+
+def save_sync_config(config):
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    with open(SYNC_CONFIG_FILE, "w", encoding="utf-8") as f:
+        json.dump(config, f, indent=2)
+
+
+def active_notes(notes):
+    """Return only non-deleted notes."""
+    return [n for n in notes if not n.get("deleted_at")]
+
+
+def purge_old_tombstones(notes):
+    """Remove tombstones older than TOMBSTONE_MAX_DAYS. Modifies list in place."""
+    cutoff = datetime.now(timezone.utc) - timedelta(days=TOMBSTONE_MAX_DAYS)
+    cutoff_iso = cutoff.isoformat()
+    notes[:] = [n for n in notes if not n.get("deleted_at") or n["deleted_at"] > cutoff_iso]
+
+
 # --- Dark Title Bar (Windows DWM) ---
 
 def set_dark_title_bar(hwnd, bg_hex):
@@ -105,9 +146,12 @@ def is_registered_startup():
 
 
 def register_startup():
-    script_path = str(Path(__file__).resolve())
-    pythonw = get_python_exe()
-    cmd = f'"{pythonw}" "{script_path}"'
+    if getattr(sys, 'frozen', False):
+        cmd = f'"{sys.executable}"'
+    else:
+        script_path = str(Path(__file__).resolve())
+        pythonw = get_python_exe()
+        cmd = f'"{pythonw}" "{script_path}"'
     try:
         key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, REG_KEY_PATH, 0, winreg.KEY_SET_VALUE)
         winreg.SetValueEx(key, APP_NAME, 0, winreg.REG_SZ, cmd)
@@ -156,12 +200,17 @@ class QuickNotesApp:
     def __init__(self):
         self.settings = load_settings()
         self.notes = load_notes()
+        self.sync_config = load_sync_config()
+        purge_old_tombstones(self.notes)
+        save_notes(self.notes)
         self.current_note_id = None
         self.save_timer = None
         self.root = None
         self.tray_icon = None
+        self.sync_manager = None
         self.is_visible = False
         self._note_id_map = {}
+        self._sync_status = ""  # "", "synced", "syncing", "offline"
 
         self.open_tabs = []
         self._tab_content = {}
@@ -169,6 +218,7 @@ class QuickNotesApp:
         self._build_ui()
         self._apply_dark_title_bar()
         self._start_tray()
+        self._start_sync()
 
     # --- Theme helpers ---
 
@@ -274,6 +324,9 @@ class QuickNotesApp:
         set_dark_title_bar(hwnd, self.bg)
 
     def _update_status(self, left="", right=""):
+        sync_text = self._get_sync_statusbar_text()
+        if sync_text:
+            right = f"{sync_text}  {right}" if right else sync_text
         self._status_left.config(text=left)
         self._status_right.config(text=right)
 
@@ -589,7 +642,7 @@ class QuickNotesApp:
         if note:
             note["content"] = content
             note["updated_at"] = datetime.now(timezone.utc).isoformat()
-            save_notes(self.notes)
+            self._save_and_sync(self.current_note_id)
 
     def _load_tab_content(self, note_id):
         self.text_editor.delete("1.0", tk.END)
@@ -612,7 +665,7 @@ class QuickNotesApp:
         note["content"] = content
         note["updated_at"] = datetime.now(timezone.utc).isoformat()
         self._tab_content[note_id] = content
-        save_notes(self.notes)
+        self._save_and_sync(note_id)
 
     # --- Settings View ---
 
@@ -712,6 +765,113 @@ class QuickNotesApp:
         # Separator
         tk.Frame(inner, bg=self.border, height=1).pack(fill=tk.X, padx=6, pady=8)
 
+        # Sync section
+        tk.Label(inner, text="  sync", font=(self.mono, self.font_size, "bold"),
+                 bg=self.bg, fg=self.fg).pack(fill=tk.X, pady=(0, 4), anchor="w")
+
+        # Status
+        status_row = tk.Frame(inner, bg=self.bg)
+        status_row.pack(fill=tk.X, pady=3, padx=6)
+        tk.Label(status_row, text="status", font=(self.mono, self.font_size),
+                 bg=self.bg, fg=self.dim, width=12, anchor="w").pack(side=tk.LEFT)
+        self._sync_status_label = tk.Label(status_row, text=self._get_sync_status_display(),
+                                            font=(self.mono, self.font_size),
+                                            bg=self.bg, fg=self.dim)
+        self._sync_status_label.pack(side=tk.LEFT)
+
+        # Device code
+        code_row = tk.Frame(inner, bg=self.bg)
+        code_row.pack(fill=tk.X, pady=3, padx=6)
+        tk.Label(code_row, text="device code", font=(self.mono, self.font_size),
+                 bg=self.bg, fg=self.dim, width=12, anchor="w").pack(side=tk.LEFT)
+        device_code = self.sync_manager.device_code if self.sync_manager else "------"
+        self._device_code_label = tk.Label(code_row, text=device_code,
+                                            font=(self.mono, self.font_size, "bold"),
+                                            bg=self.bg, fg=self.accent)
+        self._device_code_label.pack(side=tk.LEFT)
+
+        # Your IP
+        ip_row = tk.Frame(inner, bg=self.bg)
+        ip_row.pack(fill=tk.X, pady=3, padx=6)
+        tk.Label(ip_row, text="your ip", font=(self.mono, self.font_size),
+                 bg=self.bg, fg=self.dim, width=12, anchor="w").pack(side=tk.LEFT)
+        ext_ip = "unknown"
+        if self.sync_manager and self.sync_manager.external_ip:
+            ext_ip = self.sync_manager.external_ip
+        self._sync_ip_label = tk.Label(ip_row, text=ext_ip,
+                                        font=(self.mono, self.font_size),
+                                        bg=self.bg, fg=self.fg)
+        self._sync_ip_label.pack(side=tk.LEFT)
+
+        # Peer code input
+        pcode_row = tk.Frame(inner, bg=self.bg)
+        pcode_row.pack(fill=tk.X, pady=3, padx=6)
+        tk.Label(pcode_row, text="peer code", font=(self.mono, self.font_size),
+                 bg=self.bg, fg=self.dim, width=12, anchor="w").pack(side=tk.LEFT)
+        self._peer_code_var = tk.StringVar(value=self.sync_config.get("peer_code", ""))
+        tk.Entry(pcode_row, textvariable=self._peer_code_var,
+                 font=(self.mono, self.font_size), bg=self.bg2, fg=self.fg,
+                 insertbackground=self.accent, relief=tk.FLAT,
+                 width=10, border=0).pack(side=tk.LEFT, padx=(4, 0), ipady=2)
+
+        # Peer address input
+        paddr_row = tk.Frame(inner, bg=self.bg)
+        paddr_row.pack(fill=tk.X, pady=3, padx=6)
+        tk.Label(paddr_row, text="peer address", font=(self.mono, self.font_size),
+                 bg=self.bg, fg=self.dim, width=12, anchor="w").pack(side=tk.LEFT)
+        self._peer_addr_var = tk.StringVar(value=self.sync_config.get("peer_address", "") or "")
+        tk.Entry(paddr_row, textvariable=self._peer_addr_var,
+                 font=(self.mono, self.font_size), bg=self.bg2, fg=self.fg,
+                 insertbackground=self.accent, relief=tk.FLAT,
+                 width=22, border=0).pack(side=tk.LEFT, padx=(4, 0), ipady=2)
+
+        # Relay address input
+        relay_row = tk.Frame(inner, bg=self.bg)
+        relay_row.pack(fill=tk.X, pady=3, padx=6)
+        tk.Label(relay_row, text="relay", font=(self.mono, self.font_size),
+                 bg=self.bg, fg=self.dim, width=12, anchor="w").pack(side=tk.LEFT)
+        self._relay_var = tk.StringVar(value=self.sync_config.get("relay_address", "relay.example.com:9876"))
+        tk.Entry(relay_row, textvariable=self._relay_var,
+                 font=(self.mono, self.font_size), bg=self.bg2, fg=self.fg,
+                 insertbackground=self.accent, relief=tk.FLAT,
+                 width=22, border=0).pack(side=tk.LEFT, padx=(4, 0), ipady=2)
+
+        # Sync action buttons
+        sync_btn_row = tk.Frame(inner, bg=self.bg)
+        sync_btn_row.pack(fill=tk.X, pady=4, padx=6)
+
+        if not self.sync_config.get("enabled"):
+            enable_btn = tk.Label(sync_btn_row, text="[enable sync]",
+                                   font=(self.mono, self.font_size, "bold"),
+                                   bg=self.bg, fg=self.accent, cursor="hand2")
+            enable_btn.pack(side=tk.LEFT)
+            enable_btn.bind("<Button-1>", lambda e: self._enable_sync())
+            make_hoverable(enable_btn, self.accent, "#ffffff")
+        else:
+            pair_btn = tk.Label(sync_btn_row, text="[pair]",
+                                 font=(self.mono, self.font_size, "bold"),
+                                 bg=self.bg, fg=self.accent, cursor="hand2")
+            pair_btn.pack(side=tk.LEFT)
+            pair_btn.bind("<Button-1>", lambda e: self._pair_sync())
+            make_hoverable(pair_btn, self.accent, "#ffffff")
+
+            disc_btn = tk.Label(sync_btn_row, text="[disconnect]",
+                                 font=(self.mono, self.font_size),
+                                 bg=self.bg, fg="#ff3333", cursor="hand2")
+            disc_btn.pack(side=tk.LEFT, padx=(12, 0))
+            disc_btn.bind("<Button-1>", lambda e: self._disconnect_sync())
+            make_hoverable(disc_btn, "#ff3333", "#ff6666")
+
+            disable_btn = tk.Label(sync_btn_row, text="[disable sync]",
+                                    font=(self.mono, self.font_size),
+                                    bg=self.bg, fg=self.dim, cursor="hand2")
+            disable_btn.pack(side=tk.LEFT, padx=(12, 0))
+            disable_btn.bind("<Button-1>", lambda e: self._disable_sync())
+            make_hoverable(disable_btn, self.dim, "#ff3333")
+
+        # Separator before action buttons
+        tk.Frame(inner, bg=self.border, height=1).pack(fill=tk.X, padx=6, pady=8)
+
         # Action buttons
         btn_row = tk.Frame(inner, bg=self.bg)
         btn_row.pack(fill=tk.X, pady=4, padx=6)
@@ -800,7 +960,7 @@ class QuickNotesApp:
         self.settings_frame.pack_forget()
         self.list_frame.pack(fill=tk.BOTH, expand=True)
         self._refresh_note_list()
-        n = len(self.notes)
+        n = len(active_notes(self.notes))
         self._update_status(f"{n} note{'s' if n != 1 else ''}", "ctrl+n: new  ctrl+f: search")
 
     def _show_edit_view(self, note_id):
@@ -831,7 +991,8 @@ class QuickNotesApp:
         self._note_id_map = {}
 
         query = self.search_var.get().lower().strip()
-        filtered = [n for n in self.notes
+        visible = active_notes(self.notes)
+        filtered = [n for n in visible
                     if not query or query in n["content"].lower()]
         filtered.sort(key=lambda n: n.get("updated_at", ""), reverse=True)
 
@@ -940,16 +1101,35 @@ class QuickNotesApp:
             "content": "",
             "created_at": now,
             "updated_at": now,
+            "deleted_at": None,
         }
         self.notes.insert(0, note)
-        save_notes(self.notes)
+        self._save_and_sync(note["id"])
         self._show_edit_view(note["id"])
 
     def _find_note(self, note_id):
         for note in self.notes:
+            if note["id"] == note_id and not note.get("deleted_at"):
+                return note
+        return None
+
+    def _find_note_including_deleted(self, note_id):
+        for note in self.notes:
             if note["id"] == note_id:
                 return note
         return None
+
+    def _save_and_sync(self, changed_note_id=None, deleted=False):
+        save_notes(self.notes)
+        if self.sync_manager and self.sync_manager.is_connected:
+            if deleted:
+                note = self._find_note_including_deleted(changed_note_id)
+                if note:
+                    self.sync_manager.send_delete(changed_note_id, note["deleted_at"])
+            elif changed_note_id:
+                note = self._find_note(changed_note_id)
+                if note:
+                    self.sync_manager.send_update(note)
 
     def _back_to_list(self):
         self._stash_current_tab()
@@ -971,8 +1151,10 @@ class QuickNotesApp:
             if nid in self.open_tabs:
                 self.open_tabs.remove(nid)
             self._tab_content.pop(nid, None)
-            self.notes = [n for n in self.notes if n["id"] != nid]
-            save_notes(self.notes)
+            note = self._find_note_including_deleted(nid)
+            if note:
+                note["deleted_at"] = datetime.now(timezone.utc).isoformat()
+            self._save_and_sync(nid, deleted=True)
             self.current_note_id = None
 
             if self.open_tabs:
@@ -988,8 +1170,10 @@ class QuickNotesApp:
         if note_id in self.open_tabs:
             self.open_tabs.remove(note_id)
         self._tab_content.pop(note_id, None)
-        self.notes = [n for n in self.notes if n["id"] != note_id]
-        save_notes(self.notes)
+        note = self._find_note_including_deleted(note_id)
+        if note:
+            note["deleted_at"] = datetime.now(timezone.utc).isoformat()
+        self._save_and_sync(note_id, deleted=True)
         if self.current_note_id == note_id:
             self.current_note_id = None
         self._refresh_note_list()
@@ -1063,8 +1247,129 @@ class QuickNotesApp:
         tray_thread = threading.Thread(target=self.tray_icon.run, daemon=True)
         tray_thread.start()
 
+    # --- Sync ---
+
+    def _start_sync(self):
+        if not self.sync_config.get("enabled"):
+            return
+        try:
+            from sync import SyncManager
+            self.sync_manager = SyncManager(
+                config=self.sync_config,
+                get_notes=lambda: list(self.notes),
+                set_notes=self._set_notes_from_sync,
+                save_config=save_sync_config,
+                ui_callback=self._on_sync_event,
+            )
+            self.sync_manager.start()
+            self._sync_status = "offline"
+        except ImportError:
+            pass
+
+    def _set_notes_from_sync(self, notes):
+        """Called from sync thread to update notes."""
+        self.notes = notes
+        save_notes(self.notes)
+
+    def _on_sync_event(self, action, data):
+        """Called from sync thread — schedule UI update on main thread."""
+        self.root.after(0, lambda: self._handle_sync_event(action, data))
+
+    def _handle_sync_event(self, action, data):
+        if action == "status":
+            self._sync_status = data
+            self._update_sync_status_display()
+        elif action == "notes_updated":
+            self._on_remote_sync()
+
+    def _on_remote_sync(self):
+        """Refresh UI after remote changes arrived."""
+        self.notes = load_notes()
+        if self.list_frame.winfo_ismapped():
+            self._refresh_note_list()
+        elif self.edit_frame.winfo_ismapped():
+            self._refresh_tab_bar()
+            # Reload current note if it was updated remotely
+            if self.current_note_id:
+                note = self._find_note(self.current_note_id)
+                if note:
+                    cached = self._tab_content.get(self.current_note_id)
+                    if cached != note["content"]:
+                        self._tab_content[self.current_note_id] = note["content"]
+                        self._load_tab_content(self.current_note_id)
+                        self._update_line_numbers()
+
+    def _get_sync_status_display(self):
+        if not self.sync_config.get("enabled"):
+            return "disabled"
+        s = self._sync_status
+        if s == "synced":
+            return "\u25cf connected"
+        elif s == "syncing":
+            return "\u25cc syncing..."
+        elif s == "offline":
+            return "\u25cb disconnected"
+        return "\u25cb disabled"
+
+    def _update_sync_status_display(self):
+        try:
+            self._sync_status_label.config(
+                text=self._get_sync_status_display(),
+                fg=self.accent if self._sync_status == "synced" else self.dim,
+            )
+        except (AttributeError, tk.TclError):
+            pass
+
+    def _get_sync_statusbar_text(self):
+        if not self.sync_config.get("enabled"):
+            return ""
+        s = self._sync_status
+        if s == "synced":
+            return "\u21c4 synced"
+        elif s == "syncing":
+            return "\u21c4 syncing..."
+        elif s == "offline":
+            return "\u21c4 offline"
+        return ""
+
+    def _enable_sync(self):
+        self.sync_config["enabled"] = True
+        save_sync_config(self.sync_config)
+        self._start_sync()
+        self._rebuild_ui()
+
+    def _disable_sync(self):
+        if self.sync_manager:
+            self.sync_manager.stop()
+            self.sync_manager = None
+        self.sync_config["enabled"] = False
+        self._sync_status = ""
+        save_sync_config(self.sync_config)
+        self._rebuild_ui()
+
+    def _pair_sync(self):
+        peer_code = self._peer_code_var.get().strip()
+        peer_addr = self._peer_addr_var.get().strip()
+        relay_addr = self._relay_var.get().strip()
+
+        self.sync_config["peer_code"] = peer_code
+        self.sync_config["peer_address"] = peer_addr
+        self.sync_config["relay_address"] = relay_addr
+        save_sync_config(self.sync_config)
+
+        if self.sync_manager and peer_code:
+            self.sync_manager.set_peer(peer_code, peer_addr)
+
+    def _disconnect_sync(self):
+        if self.sync_manager:
+            self.sync_manager.disconnect_peer()
+        self._sync_status = "offline"
+        self._update_sync_status_display()
+
     def _quit_app(self, icon=None, item=None):
         self._stash_current_tab()
+        if self.sync_manager:
+            self.sync_manager.stop()
         if self.tray_icon:
             self.tray_icon.stop()
         self.root.after(0, self.root.destroy)
@@ -1074,5 +1379,8 @@ class QuickNotesApp:
 
 
 if __name__ == "__main__":
-    app = QuickNotesApp()
-    app.run()
+    if "--register-startup" in sys.argv:
+        register_startup()
+    else:
+        app = QuickNotesApp()
+        app.run()

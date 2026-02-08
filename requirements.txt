@@ -1,2 +1,4 @@
 pystray
 Pillow
+pynacl
+miniupnpc

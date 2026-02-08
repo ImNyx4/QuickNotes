@@ -9,8 +9,7 @@ echo.
 
 :: Register startup
 echo Registering QuickNotes to start with Windows...
-python "%~dp0quicknotes.py" --register-startup 2>nul
-reg add "HKCU\Software\Microsoft\Windows\CurrentVersion\Run" /v QuickNotes /t REG_SZ /d "pythonw.exe \"%~dp0quicknotes.py\"" /f >nul 2>&1
+python "%~dp0quicknotes.py" --register-startup
 echo.
 
 echo === Installation complete! ===
